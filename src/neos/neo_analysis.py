@@ -4,7 +4,7 @@ import lightkurve as lk
 import numpy as np
 import pandas as pd
 
-# Evitamos avisos molestos de lightkurve que no afectan el cálculo
+# Evitamos avisos de lightkurve que no afectan el cálculo
 warnings.filterwarnings("ignore", category=lk.LightkurveWarning)
 
 
@@ -143,3 +143,158 @@ def fold_rotational_curve(time_days, flux, period_days, t0=None):
     robust_amp = float(q95 - q05)
 
     return phase_sorted, flux_sorted, robust_amp
+
+
+def fit_harmonic_model(time_days, flux, period_days, n_harmonics=2):
+    """
+    Ajusta una serie armónica truncada (tipo Fourier) por mínimos cuadrados:
+        y(t) = c0 + sum_{k=1}^{n_harmonics} [ a_k cos(2*pi*k*t/P) + b_k sin(2*pi*k*t/P) ]
+    Nos sirve para modelar curvas rotacionales asimétricas o de doble pico y medir
+    qué tan bien explica la variabilidad (R^2 y amplitud pico-valle del modelo).
+    """
+    if period_days <= 0 or not np.isfinite(period_days):
+        raise ValueError("El periodo debe ser un número positivo y finito.")
+
+    t = np.asarray(time_days, dtype=float)
+    f = np.asarray(flux, dtype=float)
+
+    # Filtramos solo datos válidos por seguridad
+    ok = np.isfinite(t) & np.isfinite(f)
+    t, f = t[ok], f[ok]
+
+    # Construimos la matriz de diseño con término constante + senos y cosenos
+    omega = 2.0 * np.pi / float(period_days)
+    cols = [np.ones_like(t)]
+    for k in range(1, n_harmonics + 1):
+        cols.append(np.cos(k * omega * t))
+        cols.append(np.sin(k * omega * t))
+    design_matrix = np.column_stack(cols)
+
+    # Resolvemos por mínimos cuadrados lineales
+    coeffs, _, _, _ = np.linalg.lstsq(design_matrix, f, rcond=None)
+    model_flux = design_matrix @ coeffs
+
+    # Evaluamos la curva modelo en una fase densa [0, 1) para sacar su amplitud limpia
+    dense_phase = np.linspace(0.0, 1.0, 500)
+    dense_t = dense_phase * float(period_days)
+    dense_cols = [np.ones_like(dense_t)]
+    for k in range(1, n_harmonics + 1):
+        dense_cols.append(np.cos(k * omega * dense_t))
+        dense_cols.append(np.sin(k * omega * dense_t))
+    dense_model = np.column_stack(dense_cols) @ coeffs
+
+    # Bondad de ajuste (R^2) y dispersión residual
+    ss_res = float(np.sum((f - model_flux) ** 2))
+    ss_tot = float(np.sum((f - np.mean(f)) ** 2))
+    r2 = 1.0 - (ss_res / ss_tot) if ss_tot > 0 else np.nan
+    rms_resid = float(np.sqrt(np.mean((f - model_flux) ** 2)))
+    model_amp = float(np.max(dense_model) - np.min(dense_model))
+
+    return {
+        "period_d": float(period_days),
+        "period_h": float(period_days * 24.0),
+        "n_harmonics": int(n_harmonics),
+        "coeffs": coeffs,
+        "model_flux": model_flux,
+        "dense_phase": dense_phase,
+        "dense_model": dense_model,
+        "model_amp": model_amp,
+        "rms_resid": rms_resid,
+        "r2": r2,
+    }
+
+
+def evaluate_period_harmonics(time_days, flux, periodogram, base_period_d=None,
+                              n_harmonics=2):
+    """
+    Revisa el periodo base (por defecto el de máxima potencia del periodograma)
+    junto con sus armónicos/submúltiplos P/2 y 2P, ajustando el modelo armónico
+    a cada uno para comparar su R^2, amplitud y potencia espectral cercana.
+    """
+    t = np.asarray(time_days, dtype=float)
+    f = np.asarray(flux, dtype=float)
+
+    p_base = _val(periodogram.period_at_max_power) if base_period_d is None else float(base_period_d)
+    pg_periods = _arr(periodogram.period.value)
+    pg_power = _arr(periodogram.power)
+
+    candidates = [
+        ("P/2 (armónico)", 0.5 * p_base),
+        ("P (pico base)", p_base),
+        ("2P (submúltiplo)", 2.0 * p_base),
+    ]
+
+    rows = []
+    for label, p_cand in candidates:
+        # Buscamos la potencia más cercana en el periodograma si cae dentro del rango
+        if p_cand >= pg_periods.min() and p_cand <= pg_periods.max():
+            idx_nearest = int(np.argmin(np.abs(pg_periods - p_cand)))
+            pg_pow_near = float(pg_power[idx_nearest])
+        else:
+            pg_pow_near = np.nan
+
+        fit = fit_harmonic_model(t, f, p_cand, n_harmonics=n_harmonics)
+        _, _, amp_p5_95 = fold_rotational_curve(t, f, p_cand)
+
+        rows.append({
+            "candidato": label,
+            "periodo_d": p_cand,
+            "periodo_h": p_cand * 24.0,
+            "potencia_ls": pg_pow_near,
+            "amplitud_modelo": fit["model_amp"],
+            "amplitud_p5_p95": amp_p5_95,
+            "rms_residuo": fit["rms_resid"],
+            "r2": fit["r2"],
+        })
+
+    return pd.DataFrame(rows)
+
+
+def build_neo_summary(target, mission, time_days, flux, flux_err=None,
+                      periodogram=None, n_harmonics=2):
+    """
+    Arma un resumen estructurado (DataFrame + dict) con los resultados principales
+    del análisis rotacional del objeto para registrarlo o mostrarlo fácilmente.
+    """
+    t = np.asarray(time_days, dtype=float)
+    f = np.asarray(flux, dtype=float)
+
+    # Si no nos pasan el periodograma ya calculado, lo generamos aquí
+    if periodogram is None:
+        periodogram, _ = compute_rotational_periodogram(t, f, flux_err=flux_err)
+
+    best_p_d = _val(periodogram.period_at_max_power)
+    best_pow = _val(periodogram.max_power)
+    harmonics_df = evaluate_period_harmonics(t, f, periodogram,
+                                             base_period_d=best_p_d,
+                                             n_harmonics=n_harmonics)
+
+    # Tomamos el ajuste armónico sobre el periodo base
+    best_fit = fit_harmonic_model(t, f, best_p_d, n_harmonics=n_harmonics)
+    _, _, amp_p5_95 = fold_rotational_curve(t, f, best_p_d)
+
+    dt_med = float(np.nanmedian(np.diff(t)))
+    span_d = float(t.max() - t.min())
+
+    summary_dict = {
+        "objeto": str(target).strip(),
+        "mision": mission if mission else "No especificada",
+        "n_puntos": int(len(t)),
+        "lapso_d": round(span_d, 4),
+        "cadencia_min": round(dt_med * 24.0 * 60.0, 2),
+        "periodo_base_d": best_p_d,
+        "periodo_base_h": best_p_d * 24.0,
+        "potencia_ls_max": best_pow,
+        "amplitud_modelo": best_fit["model_amp"],
+        "amplitud_p5_p95": amp_p5_95,
+        "rms_residuo": best_fit["rms_resid"],
+        "r2_armonico": best_fit["r2"],
+        "n_armonicos": int(n_harmonics),
+        "candidatos_armonicos": harmonics_df,
+    }
+
+    summary_df = pd.DataFrame([{
+        k: v for k, v in summary_dict.items() if k != "candidatos_armonicos"
+    }])
+
+    return summary_df, summary_dict
