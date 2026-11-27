@@ -8,7 +8,7 @@ from src.neos.neo_analysis import (
 )
 
 # 1. Cambia el nombre/designación por un asteroide o NEO que quieras probar
-TARGET = "1831 Nicholson"
+TARGET = "2007 TU24"
 MISSION = None  # Puedes poner "K2" o "TESS", o dejar None para buscar
 
 # 2. Buscamos curvas de luz en MAST
