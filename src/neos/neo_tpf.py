@@ -1,9 +1,5 @@
-import warnings
 import lightkurve as lk
 import numpy as np
-
-# Ignoramos advertencias visuales de lightkurve durante las pruebas rápidas
-warnings.filterwarnings("ignore", category=lk.LightkurveWarning)
 
 
 def _arr(x):
@@ -35,10 +31,14 @@ def inspect_tpf_motion(tpf):
     col = _arr(tpf.centroid_col)
     row = _arr(tpf.centroid_row)
     time = _arr(tpf.time.value)
+    if time.ndim != 1 or col.ndim != 1 or row.ndim != 1:
+        raise ValueError("El tiempo y los centroides deben ser arreglos unidimensionales.")
+    if time.size != col.size or time.size != row.size:
+        raise ValueError("El tiempo y los centroides deben tener el mismo tamaño.")
 
     # Filtramos posiciones válidas para no arrastrar cuadros corruptos
     ok = np.isfinite(time) & np.isfinite(col) & np.isfinite(row)
-    col, row = col[ok], row[ok]
+    time, col, row = time[ok], col[ok], row[ok]
 
     if len(col) < 2:
         return {
@@ -48,7 +48,10 @@ def inspect_tpf_motion(tpf):
             "trayectoria_total_px": np.nan,
         }
 
-    # Desplazamiento neto entre inicio y fin, más trayectoria acumulada
+    order = np.argsort(time)
+    col, row = col[order], row[order]
+
+    # Desplazamiento en el detector; no sustituye una determinación orbital.
     d_col = float(col[-1] - col[0])
     d_row = float(row[-1] - row[0])
     step_dist = np.sqrt(np.diff(col) ** 2 + np.diff(row) ** 2)

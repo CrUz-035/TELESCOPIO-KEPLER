@@ -1,11 +1,7 @@
-import warnings
 import astropy.units as u
 import lightkurve as lk
 import numpy as np
 import pandas as pd
-
-# Evitamos avisos de lightkurve que no afectan el cálculo
-warnings.filterwarnings("ignore", category=lk.LightkurveWarning)
 
 
 def _arr(x):
@@ -33,6 +29,29 @@ def search_neo_lightcurves(target, mission=None):
     return lk.search_lightcurve(query)
 
 
+def download_neo_lightcurve(target, mission=None):
+    """
+    Busca y descarga la primera curva de luz disponible para un NEO.
+
+    Regresa un objeto LightCurve de lightkurve listo para analizar o graficar.
+    """
+    results = search_neo_lightcurves(target, mission=mission)
+    if len(results) == 0:
+        raise LookupError(
+            f"No se encontraron curvas de luz para el objeto '{str(target).strip()}'."
+        )
+
+    light_curve = results.download()
+    if light_curve is None:
+        raise RuntimeError(
+            f"No se pudo descargar la curva de luz para '{str(target).strip()}'."
+        )
+    if not isinstance(light_curve, lk.LightCurve):
+        raise TypeError("El producto descargado no es un objeto LightCurve.")
+
+    return light_curve
+
+
 def prepare_neo_lightcurve(lc):
     """
     Limpia valores nulos o no finitos de una curva de luz y ordena en tiempo.
@@ -42,10 +61,14 @@ def prepare_neo_lightcurve(lc):
     clean = lc.remove_nans()
     t = _arr(clean.time.value)
     f = _arr(clean.flux)
+    if t.ndim != 1 or f.ndim != 1 or t.size != f.size:
+        raise ValueError("El tiempo y el flujo deben ser arreglos unidimensionales del mismo tamaño.")
 
     # Si la curva no trae columna de error, rellenamos con NaN para mantener la forma
     if getattr(clean, "flux_err", None) is not None:
         ferr = _arr(clean.flux_err)
+        if ferr.ndim != 1 or ferr.size != f.size:
+            raise ValueError("Los errores de flujo deben tener el mismo tamaño que el flujo.")
     else:
         ferr = np.full_like(f, np.nan)
 
@@ -71,14 +94,48 @@ def compute_rotational_periodogram(time_days, flux, flux_err=None,
     """
     t = np.asarray(time_days, dtype=float)
     f = np.asarray(flux, dtype=float)
+    if t.ndim != 1 or f.ndim != 1 or t.size != f.size:
+        raise ValueError("El tiempo y el flujo deben ser arreglos unidimensionales del mismo tamaño.")
+    if not np.isfinite(min_period_h) or min_period_h <= 0:
+        raise ValueError("min_period_h debe ser positivo y finito.")
+    if not np.isfinite(max_period_d) or max_period_d <= 0:
+        raise ValueError("max_period_d debe ser positivo y finito.")
+    if (
+        not np.isfinite(samples_per_peak)
+        or int(samples_per_peak) != samples_per_peak
+        or samples_per_peak < 1
+    ):
+        raise ValueError("samples_per_peak debe ser un entero positivo.")
+    if flux_err is not None:
+        ferr = np.asarray(flux_err, dtype=float)
+        if ferr.ndim != 1 or ferr.size != f.size:
+            raise ValueError("flux_err debe tener el mismo tamaño que el flujo.")
+    else:
+        ferr = None
+
+    valid = np.isfinite(t) & np.isfinite(f)
+    if np.count_nonzero(valid) < 10:
+        raise RuntimeError("Hay muy pocos puntos válidos en la curva de luz para analizar.")
+    t, f = t[valid], f[valid]
+    if ferr is not None:
+        ferr = ferr[valid]
+    order = np.argsort(t)
+    t, f = t[order], f[order]
+    if ferr is not None:
+        ferr = ferr[order]
 
     # Cadencia mediana en días y ventana total observada
-    dt_med = float(np.nanmedian(np.diff(t)))
+    unique_time = np.unique(t)
+    if unique_time.size < 2:
+        raise ValueError("Se necesitan al menos dos tiempos de observación distintos.")
+    dt_med = float(np.median(np.diff(unique_time)))
     total_span = float(t.max() - t.min())
 
     # Acotamos periodos mínimos y máximos según el muestreo y la duración total
     min_p = max(min_period_h / 24.0, 2.0 * dt_med)
     max_p = min(max_period_d, max(min_p * 2.0, total_span / 2.0))
+    if max_p <= min_p:
+        raise ValueError("El intervalo de periodos no es válido para la cadencia y duración de los datos.")
 
     # Construimos la malla de frecuencias con muestreo suficiente por pico
     min_freq = 1.0 / max_p
@@ -90,10 +147,10 @@ def compute_rotational_periodogram(time_days, flux, flux_err=None,
         freqs = np.linspace(min_freq, max_freq, 500)
 
     # Armamos una LightCurve temporal para usar el método lombscargle de lightkurve
-    if flux_err is not None and np.any(np.isfinite(flux_err)):
-        valid_err = np.isfinite(flux_err) & (flux_err > 0)
-        fallback_err = np.nanmedian(flux_err[valid_err]) if np.any(valid_err) else 1e-3
-        err_clean = np.where(valid_err, flux_err, fallback_err)
+    if ferr is not None and np.any(np.isfinite(ferr)):
+        valid_err = np.isfinite(ferr) & (ferr > 0)
+        fallback_err = np.median(ferr[valid_err]) if np.any(valid_err) else 1e-3
+        err_clean = np.where(valid_err, ferr, fallback_err)
         lc_tmp = lk.LightCurve(time=t, flux=f, flux_err=err_clean)
     else:
         lc_tmp = lk.LightCurve(time=t, flux=f)
@@ -126,9 +183,17 @@ def fold_rotational_curve(time_days, flux, period_days, t0=None):
 
     t = np.asarray(time_days, dtype=float)
     f = np.asarray(flux, dtype=float)
+    if t.ndim != 1 or f.ndim != 1 or t.size != f.size:
+        raise ValueError("El tiempo y el flujo deben ser arreglos unidimensionales del mismo tamaño.")
+    valid = np.isfinite(t) & np.isfinite(f)
+    t, f = t[valid], f[valid]
+    if t.size < 2:
+        raise ValueError("Se necesitan al menos dos mediciones válidas para plegar la curva.")
 
     # Si no pasamos época de referencia, tomamos el primer tiempo
     epoch = float(t[0]) if t0 is None else float(t0)
+    if not np.isfinite(epoch):
+        raise ValueError("t0 debe ser finito.")
 
     # Fase centrada en [-0.5, 0.5)
     phase = ((t - epoch + 0.5 * period_days) % period_days) / period_days - 0.5
@@ -155,12 +220,19 @@ def fit_harmonic_model(time_days, flux, period_days, n_harmonics=2):
     if period_days <= 0 or not np.isfinite(period_days):
         raise ValueError("El periodo debe ser un número positivo y finito.")
 
+    if not np.isfinite(n_harmonics) or int(n_harmonics) != n_harmonics or n_harmonics < 0:
+        raise ValueError("n_harmonics debe ser un entero no negativo.")
+
     t = np.asarray(time_days, dtype=float)
     f = np.asarray(flux, dtype=float)
+    if t.ndim != 1 or f.ndim != 1 or t.size != f.size:
+        raise ValueError("El tiempo y el flujo deben ser arreglos unidimensionales del mismo tamaño.")
 
     # Filtramos solo datos válidos por seguridad
     ok = np.isfinite(t) & np.isfinite(f)
     t, f = t[ok], f[ok]
+    if t.size < 3:
+        raise ValueError("Se necesitan al menos tres mediciones válidas para ajustar el modelo.")
 
     # Construimos la matriz de diseño con término constante + senos y cosenos
     omega = 2.0 * np.pi / float(period_days)
@@ -217,6 +289,10 @@ def evaluate_period_harmonics(time_days, flux, periodogram, base_period_d=None,
     p_base = _val(periodogram.period_at_max_power) if base_period_d is None else float(base_period_d)
     pg_periods = _arr(periodogram.period.value)
     pg_power = _arr(periodogram.power)
+    if pg_periods.size == 0 or pg_periods.size != pg_power.size:
+        raise ValueError("El periodograma debe contener periodos y potencias válidos.")
+    if not np.isfinite(p_base) or p_base <= 0:
+        raise ValueError("El periodo base debe ser positivo y finito.")
 
     candidates = [
         ("P/2 (armónico)", 0.5 * p_base),
@@ -258,6 +334,19 @@ def build_neo_summary(target, mission, time_days, flux, flux_err=None,
     """
     t = np.asarray(time_days, dtype=float)
     f = np.asarray(flux, dtype=float)
+    if t.ndim != 1 or f.ndim != 1 or t.size != f.size:
+        raise ValueError("El tiempo y el flujo deben ser arreglos unidimensionales del mismo tamaño.")
+    valid = np.isfinite(t) & np.isfinite(f)
+    t, f = t[valid], f[valid]
+    if t.size < 10:
+        raise RuntimeError("Hay muy pocos puntos válidos en la curva de luz para analizar.")
+    order = np.argsort(t)
+    t, f = t[order], f[order]
+    if flux_err is not None:
+        flux_err = np.asarray(flux_err, dtype=float)
+        if flux_err.ndim != 1 or flux_err.size != valid.size:
+            raise ValueError("flux_err debe tener el mismo tamaño que el flujo.")
+        flux_err = flux_err[valid][order]
 
     # Si no nos pasan el periodograma ya calculado, lo generamos aquí
     if periodogram is None:
@@ -273,7 +362,10 @@ def build_neo_summary(target, mission, time_days, flux, flux_err=None,
     best_fit = fit_harmonic_model(t, f, best_p_d, n_harmonics=n_harmonics)
     _, _, amp_p5_95 = fold_rotational_curve(t, f, best_p_d)
 
-    dt_med = float(np.nanmedian(np.diff(t)))
+    unique_time = np.unique(t)
+    if unique_time.size < 2:
+        raise ValueError("Se necesitan al menos dos tiempos de observación distintos.")
+    dt_med = float(np.median(np.diff(unique_time)))
     span_d = float(t.max() - t.min())
 
     summary_dict = {
